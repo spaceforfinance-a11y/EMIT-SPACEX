@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 3
     env:
       PROJECT_NUMBER: '1055994576792'
-      OP: check
+      OCEAN_BATCH: '0001'
     steps:
       - name: Verify signed workflow context and, when configured, job access
         shell: python
@@ -57,24 +57,16 @@ jobs:
               'subjectTokenType':'urn:ietf:params:oauth:token-type:jwt','subjectToken':jwt})['access_token']
           print('Google STS token exchange succeeded',flush=True)
           job='https://run.googleapis.com/v2/projects/'+n+'/locations/us-central1/jobs/ocean-scan'
-          allowed=call(job+':testIamPermissions',{'permissions':['run.jobs.run']},token)
+          allowed=call(job+':testIamPermissions',{'permissions':['run.jobs.run','run.jobs.runWithOverrides','run.executions.list']},token)
           if 'run.jobs.run' not in allowed.get('permissions',[]):sys.exit('No invoke permission')
-          print('Federation and job invocation permission verified')
-          if env['OP']=='check':
-              operation=job.split('/jobs/')[0]+'/operations/ab7033ba-6704-4562-a2a6-14200f4ca732'
-              try:
-                  status=call(operation,bearer=token)
-                  print('Pilot status:', 'finished' if status.get('done') else 'pending',
-                        'error code',status.get('error',{}).get('code',0))
-                  values=status.get('response') or status.get('metadata') or {}
-                  for k in ('runningCount','succeededCount','failedCount','cancelledCount','retriedCount'):
-                      if isinstance(values.get(k),int):print(k,values[k])
-              except SystemExit:
-                  print('Operation status unavailable through this identity.')
-                  try:
-                      rows=call(job+'/executions?pageSize=1',bearer=token).get('executions',[])
-                      if rows:
-                          for k in ('runningCount','succeededCount','failedCount','cancelledCount','retriedCount'):
-                              print(k,int(rows[0].get(k,0)))
-                  except SystemExit:print('Execution status unavailable through this identity.')
+          print('Granted job checks:', sorted(allowed['permissions']))
+          # One deployment request per newly numbered commit. Replays and unrelated edits are inert.
+          with open(env['GITHUB_EVENT_PATH']) as incoming:
+              head=json.load(incoming)['head_commit']
+          serial=env['OCEAN_BATCH']
+          if (env['GITHUB_RUN_ATTEMPT']!='1' or not re.fullmatch('[0-9]{4}',serial)
+              or head['message'].strip()!='Ocean dispatch '+serial or head['id']!=env['GITHUB_SHA']):
+              print('Check only. No dispatch.')
               sys.exit(0)
+          op=call(job+':run',{},token)
+          print('Accepted operation:',op['name'].split('/')[-1],flush=True)
