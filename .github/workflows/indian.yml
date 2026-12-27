@@ -1,8 +1,6 @@
 name: Indian Ocean uppercase label correction
 on:
-  push:
-    paths:
-      - '.github/workflows/indian.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
