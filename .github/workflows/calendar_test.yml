@@ -1,6 +1,7 @@
 name: Calendar scanner archive boundary regression
 on:
-  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/calendar_test.yml']
 permissions:
   contents: read
 jobs:
@@ -35,6 +36,11 @@ jobs:
           assert 'history_${{ matrix.year }}/' in tag
           assert int(len(files)>1)==${{ matrix.split }}
           assert cs.sea(115.25,-9.05)[0]=='Indian Ocean'
+          original=cs.marine
+          from shapely.geometry import box
+          cs.marine=[(box(-1,-1,1,1),None),(box(-3,-3,3,3),'INDIAN OCEAN')]
+          assert cs.sea(0,0)==[] and cs.sea(2,0)==['Indian Ocean']
+          cs.marine=original
           with tempfile.TemporaryDirectory() as td:
               root=cs.Path(td)
               ok=cs.process(day,index[day],root)
@@ -42,6 +48,7 @@ jobs:
               doc=json.loads(path.read_bytes())
               assert doc['complete']==ok
               data=dict(doc['records'])
+              assert ok,doc['problems']
               assert data['STAC'][1]>0 and data['CENSUS'][2]>0
               for name,r in doc['records']:
                   if name!='MATCH':continue
