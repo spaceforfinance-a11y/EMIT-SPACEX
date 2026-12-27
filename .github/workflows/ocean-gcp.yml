@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     env:
-      PROJECT_NUMBER: ${{ vars.OCEAN_PROJECT_NUMBER }}
+      PROJECT_NUMBER: '1055994576792'
       OP: check
     steps:
       - name: Verify signed workflow context and, when configured, job access
@@ -29,6 +29,11 @@ jobs:
                       return json.load(r)
               except urllib.error.HTTPError as e:
                   print('HTTP',e.code,'at',url.urlsplit(endpoint).hostname)
+                  try:
+                      problem=json.loads(e.read()).get('error')
+                      reason=problem.get('status','') if isinstance(problem,dict) else problem
+                      if reason in ('NOT_FOUND','PERMISSION_DENIED','INVALID_ARGUMENT','UNAUTHENTICATED','invalid_target','invalid_request','invalid_grant','unauthorized_client','access_denied'):print('Reason:',reason)
+                  except Exception:pass
                   sys.exit(1)
           env=os.environ
           n=env['PROJECT_NUMBER']
@@ -50,6 +55,7 @@ jobs:
               'requestedTokenType':'urn:ietf:params:oauth:token-type:access_token',
               'scope':'https://www.googleapis.com/auth/cloud-platform',
               'subjectTokenType':'urn:ietf:params:oauth:token-type:jwt','subjectToken':jwt})['access_token']
+          print('Google STS token exchange succeeded',flush=True)
           job='https://run.googleapis.com/v2/projects/'+n+'/locations/us-central1/jobs/ocean-scan'
           allowed=call(job+':testIamPermissions',{'permissions':['run.jobs.run']},token)
           if 'run.jobs.run' not in allowed.get('permissions',[]):sys.exit('No invoke permission')
