@@ -13,7 +13,7 @@ def archives(date):
     if not files:
         print('RELEASE', [l[:200] for l in rq.get(f'https://raw.githubusercontent.com/adsblol/globe_history_{y}/main/RELEASES.md').text.splitlines() if date in l][:4])
     for x in sorted(files):
-        if 'trace' not in x: continue
+        if '.tar' not in x: continue
         u='https://github.com'+x
         with rq.get(u,stream=True,timeout=45) as f:
             b=next(f.iter_content(2**22))
@@ -22,13 +22,13 @@ def archives(date):
             try:
                 tf=tarfile.open(fileobj=io.BytesIO(b),mode='r|*')
                 for i,v in enumerate(tf):
-                    if i>7: break
+                    if i>25: break
                     print('MEMBER',v.name,v.size)
-                    if v.isfile():
+                    if v.isfile() and v.size<4000000:
                         import gzip
                         buf=tf.extractfile(v).read()
                         if buf[:2]==b'\x1f\x8b':buf=gzip.decompress(buf)
-                        print("TRACE",buf[:480]);break
+                        print("TRACE",buf[:600],buf[-330:]);break
             except Exception as ex: print('format',repr(ex)[:130])
         break
 for date in ['2023.09.29','2025.09.26']: archives(date)
