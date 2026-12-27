@@ -87,7 +87,7 @@ subprocess.check_call([sys.executable,'-m','pip','install','--quiet','--no-cache
 os.execv(sys.executable,[sys.executable,'ocean_job.py'])
 PY
 )
-gc run jobs create "$JOB" --region="$REGION" --image=docker.io/library/python:3.12-slim \
+gc run jobs create "$JOB" --region="$REGION" --image=docker.io/library/python:3.12-bookworm \
    --service-account="$CPU" --tasks=4 --parallelism=4 --cpu=4 --memory=12Gi --task-timeout=14400s --max-retries=0 \
    --set-env-vars="SOURCE_Z=$bundle,OCEAN_SHEET=$S,OCEAN_WRITER=$WRITER,OPENBLAS_NUM_THREADS=1" \
    --command=python --args="^~^-c~$loader"
