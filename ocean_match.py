@@ -57,7 +57,7 @@ mem=rasterio.io.MemoryFile(get('https://cdn.proj.org/us_nga_egm96_15.tif').conte
 egm=mem.open()
 geod=Geod(ellps='WGS84')
 def scenes(day):
-    boxes=['-75.5,38.8,-71,41.5','-71.3,41,-68.5,44','-81,23,-78,28','-124,35.5,-122,38.7','138.5,32.5,143,36.5','150,-36.5,154,-32']
+    boxes=['136,31,144,38','127,28,136,35','142,-42,154,-25','113,-36,117,-28','110,-14,119,-7','-163,16,-151,26','-126,31,-117,45','-86,24,-65,45']
     db=defaultdict(list)
     def trybox(box):
         try:return region(day,box)
@@ -245,52 +245,29 @@ def clouds(batch):
         r=batch[k]
         output('CTH',[k,sat(r),vals])
 
-def bestdays():
-    regions={'JFK':[(-73.82,40.415),(-73.55,40.395),(-73.32,40.48),(-73.96,40.29),(-73.62,40.21)],'BOS':[(-70.65,42.26),(-70.57,42.5),(-70.48,42.18)],'MIA':[(-79.93,25.9),(-79.95,25.64),(-79.96,26.22)],'FLL':[(-79.91,26.05),(-79.93,26.18)]}
-    plans=defaultdict(list)
-    for key,pts in regions.items():
-        if key=='FLL':continue
-        xx,yy=zip(*pts)
-        box=','.join(map(str,(min(xx),min(yy),max(xx),max(yy))))
-        for period in [('2025-04-15','2025-09-30'),('2025-10-01','2025-12-30'),('2024-04-01','2024-09-30')]:
+def choices():
+    scores=defaultdict(float)
+    for year in [2026,2025]:
+        for month,start,end in [('summer','05-01','07-31'),('fall','08-01','10-15')]:
             try:
-                p=dict(collections='sentinel-2-l2a',bbox=box,datetime=period[0]+'T00:00:00Z/'+period[1]+'T23:59:59Z',limit=150,query='{"eo:cloud_cover":{"gt":99.5}}')
+                p=dict(collections='sentinel-2-l2a',bbox='139.43,33.7,141.78,35.8',datetime=f'{year}-{start}T00:00:00Z/{year}-{end}T23:59:59Z',limit=260,query='{"eo:cloud_cover":{"gt":98}}')
                 for f in get('https://earth-search.aws.element84.com/v1/search',params=p).json()['features']:
                     a=f['properties'];day=a['datetime'][:10]
-                    t=dt.datetime.fromisoformat(a['datetime'].replace('Z','+00:00')).timestamp()
-                    for x,y in pts:
-                        if shape(f['geometry']).buffer(-.08).contains(Point(x,y)):
-                            plans[day].append(dict(x=x,y=y,t=t,iso=a['datetime'],port=key))
+                    poly=shape(f['geometry']).buffer(-.09)
+                    for x,y in [(140.9,35.55),(140.94,35.31),(140.71,35.09),(140.45,34.88),(139.93,34.72),(139.74,34.58),(139.67,34.19),(140.7,34.63),(141.38,35.16),(141.45,35.74)]:
+                        if poly.contains(Point(x,y)):scores[day]+=(a['eo:cloud_cover']-97.9)**2
             except Exception:traceback.print_exc()
-    def grade(day):
-        pts=plans[day];r=pts[0];s=sat(r)
-        try:
-            tmp,url=frame(s,int(r['t']//600)*600)
-            if tmp is None:return
-            with tmp,netCDF4.Dataset(tmp.name) as nc:
-                qual=[]
-                for p in pts:
-                    if abs(r['t']-p['t'])>200:continue
-                    a=stats(nc,s,p)[0]
-                    if a[0]==a[1] and a[1]>=5:qual.append(a[2])
-                print('RANK',day,r['port'],qual)
-                if qual:return sum(max(z-6500,0) for z in qual),day
-        except Exception:traceback.print_exc()
-    rank=[]
-    for day in sorted(plans,key=lambda x:len(plans[x]),reverse=True)[:22]:
-        v=grade(day)
-        if v and v[0]>0:rank.append(v)
-        if len([a for a,d in rank if a>=12000])>=3:break
-    print('CHOICES',sorted(rank,reverse=True))
-    return [d for a,d in sorted(rank,reverse=True)[:3]]
+    top=sorted(scores,key=scores.get,reverse=True)
+    print('CHOICES',[(d,round(scores[d],3)) for d in top[:12]])
+    return top[:2]
 
-for day in bestdays():
+for day in choices():
     try:
         db=scenes(day)
         if not db:break
         batch=flights(day,db)
         print('DOMAINS',day,[(s,sum(sat(r)==s for r in batch)) for s in [0,9,16,18]])
-        keep=[r for r in batch if sat(r) and r['off']]
+        keep=[r for r in batch if sat(r) and r['off'] and r['water'][0].endswith('Ocean')]
         for k,r in enumerate(keep):output('PAIR',[k,r])
         clouds(keep)
     except Exception:traceback.print_exc()
