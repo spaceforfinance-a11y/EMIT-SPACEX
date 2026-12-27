@@ -38,15 +38,13 @@ jobs:
           oidc+=('&' if '?' in oidc else '?')+url.urlencode({'audience':audience if n else 'urn:ocean:preflight'})
           jwt=call(oidc,bearer=env['ACTIONS_ID_TOKEN_REQUEST_TOKEN'])['value']
           claims=json.loads(base64.urlsafe_b64decode(jwt.split('.')[1]+'==='))
-          expected={'repository_id':'1483477901','repository_owner_id':'364831046','event_name':'push',
+          expected={'repository_id':'1483477901','repository_owner_id':'364831046','actor_id':'364831046','event_name':'push',
                     'ref':'refs/heads/main','workflow_ref':'spaceforfinance-a11y/EMIT-SPACEX/.github/workflows/ocean-gcp.yml@refs/heads/main'}
           for k,v in expected.items():
               if claims.get(k)!=v:sys.exit('Unexpected '+k)
           print('OIDC context OK. Actor ID:',claims['actor_id'],flush=True)
           if not n:
-              if env['OP']!='check':sys.exit('No project configured')
-              print('No project variable. GitHub OIDC test only. No Google calls.')
-              sys.exit(0)
+              sys.exit('OCEAN_PROJECT_NUMBER is not configured. No Google calls.')
           token=call('https://sts.googleapis.com/v1/token',{
               'audience':audience,'grantType':'urn:ietf:params:oauth:grant-type:token-exchange',
               'requestedTokenType':'urn:ietf:params:oauth:token-type:access_token',
