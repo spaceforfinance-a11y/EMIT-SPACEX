@@ -1,8 +1,6 @@
 name: Indian Ocean and archive recovery
 on:
-  push:
-    paths:
-      - '.github/workflows/supplement.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
