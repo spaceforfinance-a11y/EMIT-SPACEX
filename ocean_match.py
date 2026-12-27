@@ -26,10 +26,11 @@ def output(key,d):
     s=json.dumps(d,separators=(',',':'),default=str,ensure_ascii=True)
     print(key,s)
     with open('results/'+key+'.jsonl','a') as out:print(s,file=out)
-def scenes(day):
+
+def region(day,box):
     db=defaultdict(list)
     url='https://earth-search.aws.element84.com/v1/search'
-    p={'collections':'sentinel-2-l2a','datetime':day+'T00:00:00Z/'+day+'T23:59:59Z','limit':400,'query':'{"eo:cloud_cover":{"gt":90}}'}
+    p={'collections':'sentinel-2-l2a','datetime':day+'T00:00:00Z/'+day+'T23:59:59Z','bbox':box,'limit':85,'query':'{"eo:cloud_cover":{"gt":90}}'}
     seen=set()
     for k in range(25):
         js=get(url,params=p).json()
@@ -46,7 +47,7 @@ def scenes(day):
         url=next((x['href'] for x in js['links'] if x['rel']=='next'),None)
         if not url:break
         p=None
-    print('CATALOG',day,len(seen),len(db),k+1,js.get('numberMatched'))
+    print('CATALOG',day,box,len(seen),len(db),k+1,js.get('numberMatched'))
     return db
 marine=sorted([(shape(z['geometry']),z['properties']['name']) for z in get('https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_geography_marine_polys.geojson').json()['features']],key=lambda s:s[0].area)
 def sea(x,y):
@@ -55,6 +56,17 @@ def sea(x,y):
 mem=rasterio.io.MemoryFile(get('https://cdn.proj.org/us_nga_egm96_15.tif').content)
 egm=mem.open()
 geod=Geod(ellps='WGS84')
+def scenes(day):
+    boxes=['-89,22,-64,46','-129,26,-115,53','-163,16,-151,26','130,25,147,44','143,-43,156,-23','-14,43,9,62','-26,62,34,80','66,3,88,22','103,-9,124,24','-84,-37,-33,17','-20,22,0,42','-170,50,-130,68']
+    db=defaultdict(list)
+    def trybox(box):
+        try:return region(day,box)
+        except Exception as ex:print('BOXFAIL',box,str(ex)[:145]);return {}
+    with ThreadPoolExecutor(4) as pool:
+        for part in pool.map(trybox,boxes):
+            for key,items in part.items():db[key].extend(items)
+    return db
+
 def flights(day,db):
     tag='v'+day.replace('-','.')+'-planes-readsb-prod-0'
     url=f'https://github.com/adsblol/globe_history_{day[:4]}/releases/expanded_assets/{tag}'
@@ -125,10 +137,119 @@ def sat(r):
     cen={16 if r['iso'][:10]<'2025-04-07' else 19:-75.2,18:-137,9:140.7}
     ang={s:math.cos(math.radians(x-c))*math.cos(math.radians(y)) for s,c in cen.items()}
     return max(ang,key=ang.get) if max(ang.values())>.44 else 0
+
+def frame(s,t):
+    date=utc(t)
+    if s==9:
+        base='https://noaa-himawari9.s3.amazonaws.com/'
+        prefix=date.strftime('AHI-L2-FLDK-Clouds/%Y/%m/%d/%H%M/')
+        probe='AHI-CHGT_'
+    else:
+        base=f'https://noaa-goes{s}.s3.amazonaws.com/'
+        prefix=date.strftime('ABI-L2-ACHA2KMF/%Y/%j/%H/')
+        probe=date.strftime('_s%Y%j%H%M')
+    raw=get(base,params={'list-type':'2','prefix':prefix}).content
+    keys=[z.text for z in ET.fromstring(raw).findall('.//{*}Key') if probe in z.text and z.text.endswith('.nc')]
+    if not keys:return None,None
+    url=base+sorted(keys)[-1]
+    tmp=tempfile.NamedTemporaryFile(suffix='.nc')
+    with get(url,stream=True) as r:
+        for blob in r.iter_content(1048576):tmp.write(blob)
+    tmp.flush()
+    return tmp,url
+xyz=Transformer.from_crs(4979,4978,always_xy=True)
+llh=Transformer.from_crs(4978,4979,always_xy=True)
+def intersect(lon,lat,lon0,h,z):
+    S=np.array(xyz.transform(lon0,0,h))
+    V=np.array(xyz.transform(lon,lat,z))-S
+    axes=np.array([6378137.,6378137.,6356752.314])
+    u=S/axes;v=V/axes
+    sol=np.roots([v@v,2*(u@v),u@u-1])
+    assert np.isreal(sol).all()
+    return llh.transform(*(S+min(sol)*V))[:2]
+def stats(nc,s,r):
+    lon,lat=r['x'],r['y']
+    if s==9:
+        h=35785831.;lon0=140.7
+        proj=Proj(proj='geos',h=h,lon_0=lon0,sweep='y',ellps='WGS84')
+        x,y=proj(lon,lat);i,j=round(2749.5-y/2000),round(2749.5+x/2000)
+    else:
+        m=nc['goes_imager_projection']
+        h=m.perspective_point_height;lon0=m.longitude_of_projection_origin
+        proj=Proj(proj='geos',h=h,lon_0=lon0,sweep='x',a=m.semi_major_axis,b=m.semi_minor_axis)
+        x,y=proj(lon,lat)
+        X=nc['x'][:].astype(float)*h;Y=nc['y'][:].astype(float)*h
+        i,j=int(np.argmin(abs(Y-y))),int(np.argmin(abs(X-x)))
+    sl=np.s_[i-47:i+48,j-47:j+48]
+    def field(name):return np.ma.filled(nc[name][sl].astype(float),np.nan)
+    if s==9:
+        L,B=field('Longitude'),field('Latitude')
+        z,err,q=field('CldTopHght'),field('ZcError'),field('CloudHgtQF')
+    else:
+        L,B=proj(*np.meshgrid(X[sl[1]],Y[sl[0]]),inverse=True)
+        z,q=field('HT'),field('DQF');err=np.full_like(z,2000.)
+    P=local(lon,lat);A,B=P(L,B)
+    dx,dy=P(*intersect(lon,lat,lon0,h,20000))
+    f=np.clip((A*dx+B*dy)/max(dx**2+dy**2,1.),0.,1.)
+    dist=np.hypot(A-dx*f,B-dy*f)
+    radius=np.hypot(A,B)
+    iy,ix=np.unravel_index(np.nanargmin(radius),z.shape)
+    assert radius[iy,ix]<6000 and min(np.nanmin(dist[[0,-1],:]),np.nanmin(dist[:,[0,-1]]))>8000
+    valid=np.isfinite(z)&(z>0)&(z<=20000)&(q==0)&(err>=0)&(err<15000)
+    def pack(roi):
+        ok=valid&roi
+        if not ok.any():return [int(roi.sum()),0,None,None,None,None]
+        return [int(roi.sum()),int(ok.sum()),round(float(z[ok].min())),round(float(np.median(z[ok]))),round(float((z-err)[ok].min())),round(float(err[ok].max()))]
+    return [pack(dist<=7000),pack(radius<=5000),i-47+int(iy),j-47+int(ix),round(float(radius[iy,ix])),round(math.hypot(dx,dy)),round(float(z[iy,ix])) if valid[iy,ix] else None]
+
+def clouds(batch):
+    tasks=defaultdict(list)
+    for k,r in enumerate(batch):
+        s=sat(r)
+        if s and r['off']:
+            t0=int(r['t']//600)*600
+            for t in (t0-600,t0,t0+600):
+                tasks[s,t].append(k)
+    print('TASKS',len(tasks))
+    def fetch(job):
+        try:return frame(*job)
+        except Exception as ex:print('FAIL',job,str(ex)[:190]);return None,None
+    results=defaultdict(dict)
+    with ThreadPoolExecutor(3) as pool:
+        jobs=iter(sorted(tasks))
+        active={}
+        def advance():
+            job=next(jobs,None)
+            if job:active[job]=pool.submit(fetch,job)
+        for _ in range(3):advance()
+        while active:
+            job=next(iter(active))
+            s,t=job
+            tmp,url=active.pop(job).result()
+            advance()
+            if not tmp:continue
+            try:
+                with netCDF4.Dataset(tmp.name) as nc:
+                    if s==9:
+                        q=nc['CloudHgtQF']
+                        print('FLAG',str(q)[:350].replace('\n',' '))
+                    output('FRAME',[s,t,url])
+                    for k in tasks[job]:
+                        try:results[k][t]=stats(nc,s,batch[k])
+                        except Exception as ex:print('INVALID',k,repr(ex)[:100])
+            except Exception:traceback.print_exc()
+            finally:tmp.close()
+    for k,vals in results.items():
+        r=batch[k]
+        output('CTH',[k,sat(r),vals])
+
 for day in ['2023-09-29','2023-06-21','2023-08-25','2023-10-09']:
     try:
-        batch=flights(day,scenes(day))
-        for r in batch:
-            if sat(r) and r['off']:output('PAIR',r)
+        db=scenes(day)
+        if not db:break
+        batch=flights(day,db)
         print('DOMAINS',day,[(s,sum(sat(r)==s for r in batch)) for s in [0,9,16,18]])
+        keep=[r for r in batch if sat(r) and r['off']]
+        for k,r in enumerate(keep):output('PAIR',[k,r])
+        clouds(keep)
     except Exception:traceback.print_exc()
