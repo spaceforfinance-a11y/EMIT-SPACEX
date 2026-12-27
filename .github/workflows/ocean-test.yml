@@ -1,0 +1,67 @@
+name: Test Cloud Run packaging without Google credentials
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ocean-test.yml', 'ops/google_setup.sh', 'ops/ocean_job.py']
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate bootstrap and exercise isolated worker
+        run: |
+          set -eu
+          bash -n ops/google_setup.sh
+          docker run --rm -i -v "$PWD:/src:ro" -w /src python:3.12-slim python -B - <<'PY'
+          from pathlib import Path
+          import os, sys, json, base64, zlib
+          from ops import ocean_job as w
+          text=Path('ops/google_setup.sh').read_text()
+          bundle,loader=[s.split('\nPY\n')[0] for s in text.split("<<'PY'\n")[1:]]
+          exec(bundle.replace('print(out)','print("Bundle size:",len(out))'))
+          os.environ['SOURCE_Z']=out
+          exec(loader.split('os.execv(')[0])
+          import requests,orjson,numpy,netCDF4,rasterio,pyproj,shapely
+          from global_land_mask import globe
+          import calendar as cal
+          def point(t):return [t,0,0,5000,200,45,0,0,'adsb_icao',5100,0]
+          obs={str(k):[[8,8,4800,5000,3500,1300]] for k in (0,600,1200)}
+          r=dict(t=603,base=600,ab=[point(0),point(6)],scans=obs,urls=['a','b','c'],
+                 upper=2000,geom=True,off=True,water=['Test Ocean'],edge=5001,cloud=95,
+                 id='test',safe='test.SAFE',icao='000001',reg=None,flight='TEST',model='T',
+                 iso='time',y=0,x=0,h=1500,s=18,path='file',idx=0)
+          d=dict(day='2024-02-01',complete=True,problems=[],records=[['MATCH',r],['NO_GEO',r]])
+          writes=w.changes(d,1,'test')
+          assert len(writes)==3
+          assert len(writes[1]['appendCells']['rows'][0]['values'])==34
+          assert len(writes[2]['appendCells']['rows'][0]['values'])==9
+          assert writes[0]['updateCells']['rows'][0]['values'][0]['userEnteredValue']['stringValue']=='完成'
+          for k,v in [('edge',5000),('upper',3500),('cloud',90),('off',False),('geom',False),('water',['Land']),('scans',{})]:
+              assert not w.valid(dict(r,**{k:v}))
+          assert not w.valid(dict(r,ab=[point(-40),point(6)]))
+          r['ab'][0][8]='adsc'
+          assert not w.valid(r)
+          d['complete']=False
+          assert w.changes(d,1,'test')[0]['updateCells']['rows'][0]['values'][0]['userEnteredValue']['stringValue']=='待补查'
+          db=[]
+          import datetime as dt
+          days=[[(dt.date(2023,1,1)+dt.timedelta(days=i)).isoformat(),'prod-0','2023','待检索'] for i in range(1406)]
+          days[0][3]='完成'
+          class Fake:
+              def read(self,name):
+                  if name=='Control!B2':return [[9]]
+                  if name=='Queue!A2:D1407':return days
+                  return [days[int(name.split('!A')[1].split(':')[0])-2]]
+              def write(self,rows):db.append(rows[0]['updateCells']['start']['rowIndex'])
+          os.environ.update(CLOUD_RUN_TASK_INDEX='0',CLOUD_RUN_TASK_COUNT='4',CLOUD_RUN_EXECUTION='test')
+          w.Store=Fake
+          w.scan=lambda day,*a:dict(day=day,records=[],problems=[],complete=True)
+          w.main()
+          assert db==[5,5,9,9],db
+          print('Synthetic filters and resume passed. No research data or Google credentials used.')
+          PY
