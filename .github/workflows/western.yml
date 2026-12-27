@@ -1,0 +1,25 @@
+name: Western Australia ocean geography check
+on:
+  push:
+    paths:
+      - '.github/workflows/western.yml'
+permissions:
+  contents: read
+jobs:
+  ocean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        part: ["0 2023-05-06","1 2023-07-25","2 2024-05-20","3 2026-06-21","4 2026-09-27","5 2026-04-30"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Match archived trajectories and sample meteorological heights
+        run: |
+          mkdir -p results
+          pip -q install numpy requests shapely pyproj netCDF4 rasterio global-land-mask orjson
+          python -u western.py ${{ matrix.part }}
