@@ -13,6 +13,60 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Test existing identities, transient IAM reads and fail-closed checks
+        shell: bash
+        run: |
+          set -eu
+          python3 - <<'TEST_IAM'
+          from pathlib import Path
+          from unittest.mock import patch
+          import sys, json, http.client
+          src=Path('ops/google_setup.sh').read_text()
+          scope={'__name__':'test'}
+          exec(src.split("<<'CHECK_WIF'\n")[1].split('\nCHECK_WIF')[0],scope)
+          root='projects/123456789/locations/global/workloadIdentityPools/test'
+          issuer='https://token.actions.githubusercontent.com'
+          provider=dict(name=root+'/providers/github',state='ACTIVE',
+              oidc={'issuerUri':issuer},attributeCondition='expected',
+              attributeMapping={'google.subject':'assertion.sub','attribute.repository_id':'assertion.repository_id'})
+          records={root:dict(name=root,state='ACTIVE',displayName='test'),
+                   root+'/providers/github':provider,
+                   root+'/providers':dict(workloadIdentityPoolProviders=[provider])}
+          def check(mode):
+              calls=[]
+              sleeps=[]
+              class Fake:
+                  def __init__(self,host,timeout):
+                      assert host=='iam.googleapis.com'
+                  def request(self,method,url,headers):
+                      assert method=='GET' and url.startswith('/v1/'+root)
+                      self.path=url[4:]
+                      assert self.path in records
+                      calls.append(self.path)
+                  def getresponse(self):
+                      self.status=200
+                      if self.path.endswith('/providers') and (mode=='forever' or (mode=='retry' and calls.count(self.path)==1)):self.status=404
+                      if mode=='forbidden':self.status=403
+                      return self
+                  def read(self):
+                      row=records[self.path]
+                      if self.path.endswith('/providers'):
+                          if mode=='retry' and calls.count(self.path)==2:row={}
+                          if mode=='extra':row={'workloadIdentityPoolProviders':[provider,provider]}
+                      if self.path.endswith('/github') and mode=='wrong':row=dict(row,attributeCondition='wrong')
+                      return json.dumps(row).encode()
+                  def close(self):pass
+              with patch.object(sys,'argv',['script','example','123456789','test','test',issuer,'expected']), patch('http.client.HTTPSConnection',Fake), patch('subprocess.check_output',return_value='fake'), patch.object(scope['wait_for_iam'],'__defaults__',(sleeps.append,)):
+                  try:scope['main']()
+                  except SystemExit as e:
+                      assert mode in ('wrong','extra','forbidden','forever'),e
+                      assert sum(sleeps)==(300 if mode=='forever' else 0)
+                      return
+                  assert mode in ('ok','retry')
+                  assert sleeps==([4,8] if mode=='retry' else [])
+          for mode in ('ok','retry','wrong','extra','forbidden','forever'):check(mode)
+          print('All six IAM simulations passed')
+          TEST_IAM
       - name: Validate bootstrap and exercise isolated worker
         run: |
           set -eu
