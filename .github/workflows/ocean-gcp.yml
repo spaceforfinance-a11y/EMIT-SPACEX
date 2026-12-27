@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 3
     env:
       PROJECT_NUMBER: '1055994576792'
-      OCEAN_BATCH: '0011'
+      OCEAN_BATCH: '0012'
     steps:
       - name: Verify signed workflow context and, when configured, job access
         shell: python
