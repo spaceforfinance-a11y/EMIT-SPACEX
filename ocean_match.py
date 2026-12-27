@@ -1,40 +1,42 @@
-"""Public source validation for the marine STAC/ADS-B collocation tool. ADSB.lol ODbL 1.0."""
-import requests as rq, netCDF4, re, io, tarfile
+"""Integration checks of public flight history releases and STAC geometry. Data: ADSB.lol, ODbL 1.0."""
+import requests as rq, tarfile, io, re, json, collections
 from concurrent.futures import ThreadPoolExecutor
-def archive(y):
-    url=f'https://raw.githubusercontent.com/adsblol/globe_history_{y}/main/RELEASES.md'
-    r=rq.get(url,timeout=30)
-    print('release',y,r.status_code,len(r.content),r.text[:180])
-    l=[l for l in r.text.splitlines() if f'{y}-09-26' in l]
-    if not l: return
-    print('marker',l[0][:650])
-    links=re.findall(r'\((https://github.com/adsblol/[^)]+)\)',l[0])
-    for u in sorted(links,key=lambda z:'prod-0' not in z)[:1]:
-        with rq.get(u,stream=True,timeout=40) as a:
-            print('file',u,a.status_code,a.headers.get('Content-Length'))
-            b=next(a.iter_content(2097152))
-            print('magic',b[:25])
+def archives(date):
+    y=date[:4]
+    url=f'https://api.github.com/repos/adsblol/globe_history_{y}/releases/tags/v{date}-planes-readsb-prod-0'
+    r=rq.get(url,timeout=25)
+    print('ASSETS',date,r.status_code,[(x['name'],x['size']) for x in r.json().get('assets',[])])
+    for x in r.json().get('assets',[]):
+        if x['size']<300000:continue
+        u=x['browser_download_url']
+        with rq.get(u,stream=True,timeout=45) as f:
+            b=next(f.iter_content(2**22))
+            print('ASSET',u,f.status_code,b[:26])
+            if not f.ok:continue
             try:
-                tf=tarfile.open(fileobj=io.BytesIO(b),mode='r:*')
-                for i,f in enumerate(tf):
-                    if i>5:break
-                    print('entry',f.name,f.size)
-            except Exception as e: print('parse',repr(e))
-def weather(u):
-    resp=rq.get(u,timeout=45)
-    print('NC',resp.status_code,len(resp.content))
-    with netCDF4.Dataset('test',memory=resp.content) as f:
-        print('vars',list(f.variables))
-        for name,v in f.variables.items():
-            if name.lower() in ('ht','zc','zcerror','qf','dqf','longitude','latitude','y','x','qf1','qualityflag') or 'qual' in name.lower():
-                print('var',name,v.shape,getattr(v,'units',''),getattr(v,'flag_meanings',''),v[tuple(m//2 for m in v.shape)])
-def api(u):
-    r=rq.get(u,timeout=30)
-    print('api',u,r.status_code,len(r.content),r.content[:75])
-with ThreadPoolExecutor(4) as ex:
-    jobs=[ex.submit(archive,y) for y in [2023,2025,2026]]
-    jobs+=[ex.submit(weather,url) for url in ['https://noaa-himawari9.s3.amazonaws.com/AHI-L2-FLDK-Clouds/2023/09/09/0130/AHI-CHGT_v1r1_h09_s202309090130203_e202309090139397_c202309090147552.nc','https://noaa-goes16.s3.amazonaws.com/ABI-L2-ACHA2KMF/2023/252/15/OR_ABI-L2-ACHA2KMF-M6_G16_s20232521500206_e20232521509514_c20232521512590.nc']]
-    jobs+=[ex.submit(api,url) for url in ['https://cdn.proj.org/us_nga_egm96_15.tif','https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_geography_marine_polys.geojson','https://api.github.com/repos/adsblol/globe_history_2023/releases/latest']]
-    for j in jobs:
-        try:j.result()
-        except Exception as e:print('ERR',str(e)[:110])
+                tf=tarfile.open(fileobj=io.BytesIO(b),mode='r|*')
+                for i,v in enumerate(tf):
+                    if i>7: break
+                    print('MEMBER',v.name,v.size)
+            except Exception as ex: print('format',repr(ex)[:130])
+        break
+def find(bbox,dt):
+    p={'collections':'sentinel-2-l2a','bbox':bbox,'datetime':dt,'limit':500,'query':'{"eo:cloud_cover":{"gt":90}}'}
+    r=rq.get('https://earth-search.aws.element84.com/v1/search',params=p,timeout=40)
+    fs=r.json()['features']
+    if fs:
+        f=fs[0]
+        print('SAMPLE',bbox,f['id'],f['properties']['s2:product_uri'],f['bbox'],f['geometry']['type'],str(f['geometry'])[:150])
+    cnt=collections.Counter()
+    for f in fs:
+        if f['properties']['eo:cloud_cover']<99.7: continue
+        if bbox.startswith('139') and f['id'].split('_')[1] not in ['54SVD','54SWD','54SWE','54SUD','54SVC','54SVE']:continue
+        cnt[f['properties']['datetime'][:10]]+=1
+    print('HIGH',bbox,dt,len(fs),cnt.most_common(12))
+if __name__=='__main__':
+    with ThreadPoolExecutor(5) as e:
+        jobs=[e.submit(archives,x) for x in ['2023.09.26','2025.09.26','2026.09.26']]
+        jobs+=[e.submit(find,b,t) for b in ['139,33,142.6,36.4','-74,39,-72.3,40.5','151.5,-35.5,153.5,-33'] for t in ['2023-06-01T00:00:00Z/2023-09-30T23:59:59Z','2023-10-01T00:00:00Z/2023-12-31T23:59:59Z']]
+        for j in jobs:
+            try:j.result()
+            except Exception as ex:print('ERROR',repr(ex)[:120])
