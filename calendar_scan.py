@@ -99,7 +99,9 @@ def sea(x,y):
     # https://www.wa.gov.au/system/files/2022-11/Social-values-of-South-West-water-resources.pdf
     if 110<x<115.32 and -32.75<y< -30.8:return ['Indian Ocean','West of Rottnest']
     p=Point(x,y)
-    return [n.title() for g,n in marine if g.contains(p)][:4]
+    names=[n for g,n in marine if g.contains(p)]
+    if not names or not names[0]:return []
+    return [n.title() for n in names[:4] if n]
 mem=rasterio.io.MemoryFile(get('https://cdn.proj.org/us_nga_egm96_15.tif').content)
 egm=mem.open()
 geod=Geod(ellps='WGS84')
