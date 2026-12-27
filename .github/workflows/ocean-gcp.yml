@@ -1,0 +1,62 @@
+name: Ocean job identity and dispatch
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ocean-gcp.yml']
+permissions:
+  id-token: write
+concurrency:
+  group: ocean-gcp-submit
+  cancel-in-progress: false
+jobs:
+  identity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      PROJECT_NUMBER: ${{ vars.OCEAN_PROJECT_NUMBER }}
+      OP: check
+    steps:
+      - name: Verify signed workflow context and, when configured, job access
+        shell: python
+        run: |
+          import base64,json,os,re,sys,urllib.request as req,urllib.parse as url,urllib.error
+          def call(endpoint,payload=None,bearer=None):
+              headers={'Content-Type':'application/json'}
+              if bearer:headers['Authorization']='Bearer '+bearer
+              data=json.dumps(payload).encode() if payload is not None else None
+              try:
+                  with req.urlopen(req.Request(endpoint,data,headers),timeout=30) as r:
+                      return json.load(r)
+              except urllib.error.HTTPError as e:
+                  print('HTTP',e.code,'at',url.urlsplit(endpoint).hostname)
+                  sys.exit(1)
+          env=os.environ
+          n=env['PROJECT_NUMBER']
+          if n and not re.fullmatch('[0-9]{5,20}',n):sys.exit('Invalid project number')
+          audience='//iam.googleapis.com/projects/'+n+'/locations/global/workloadIdentityPools/ocean-scan-gh/providers/github'
+          oidc=env['ACTIONS_ID_TOKEN_REQUEST_URL']
+          oidc+=('&' if '?' in oidc else '?')+url.urlencode({'audience':audience if n else 'urn:ocean:preflight'})
+          jwt=call(oidc,bearer=env['ACTIONS_ID_TOKEN_REQUEST_TOKEN'])['value']
+          claims=json.loads(base64.urlsafe_b64decode(jwt.split('.')[1]+'==='))
+          expected={'repository_id':'1483477901','repository_owner_id':'364831046','event_name':'push',
+                    'ref':'refs/heads/main','workflow_ref':'spaceforfinance-a11y/EMIT-SPACEX/.github/workflows/ocean-gcp.yml@refs/heads/main'}
+          for k,v in expected.items():
+              if claims.get(k)!=v:sys.exit('Unexpected '+k)
+          print('OIDC context OK. Actor ID:',claims['actor_id'],flush=True)
+          if not n:
+              if env['OP']!='check':sys.exit('No project configured')
+              print('No project variable. GitHub OIDC test only. No Google calls.')
+              sys.exit(0)
+          token=call('https://sts.googleapis.com/v1/token',{
+              'audience':audience,'grantType':'urn:ietf:params:oauth:grant-type:token-exchange',
+              'requestedTokenType':'urn:ietf:params:oauth:token-type:access_token',
+              'scope':'https://www.googleapis.com/auth/cloud-platform',
+              'subjectTokenType':'urn:ietf:params:oauth:token-type:jwt','subjectToken':jwt})['access_token']
+          job='https://run.googleapis.com/v2/projects/'+n+'/locations/us-central1/jobs/ocean-scan'
+          allowed=call(job+':testIamPermissions',{'permissions':['run.jobs.run']},token)
+          if 'run.jobs.run' not in allowed.get('permissions',[]):sys.exit('No invoke permission')
+          print('Federation and job invocation permission verified')
+          if env['OP']=='check':sys.exit(0)
+          if env['OP']!='run' or env['GITHUB_RUN_ATTEMPT']!='1':sys.exit('Refused repeated or invalid dispatch')
+          op=call(job+':run',{},token)
+          print('Accepted operation:',op['name'].split('/')[-1])
