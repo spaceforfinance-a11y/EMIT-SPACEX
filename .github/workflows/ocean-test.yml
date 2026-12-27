@@ -17,7 +17,7 @@ jobs:
         run: |
           set -eu
           bash -n ops/google_setup.sh
-          docker run --rm -i -v "$PWD:/src:ro" -w /src python:3.12-slim python -B - <<'PY'
+          docker run --rm -i -v "$PWD:/src:ro" -w /src python:3.12-bookworm python -B - <<'PY'
           from pathlib import Path
           import os, sys, json, base64, zlib
           from ops import ocean_job as w
