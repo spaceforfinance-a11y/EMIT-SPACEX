@@ -1,8 +1,6 @@
 name: Historical multi-ocean collocations
 on:
-  push:
-    paths:
-      - '.github/workflows/historical.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
