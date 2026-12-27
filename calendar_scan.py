@@ -29,15 +29,21 @@ def local(x,y):return Transformer.from_crs('EPSG:4326',f'+proj=aeqd +lon_0={x} +
 def output(key,d):
     print(key,json.dumps(d,separators=(',',':'),default=str,ensure_ascii=True),flush=True)
     records.append([key,d])
+def archive_text(repo,branch,resource):
+    try:
+        return get(f'https://raw.githubusercontent.com/{repo}/{branch}/{resource}').text
+    except rq.RequestException:
+        return get(f'https://cdn.jsdelivr.net/gh/{repo}@{branch}/{resource}').text
 def catalog():
     choices=defaultdict(list)
     for yr in range(2023,2027):
-        index=get(f'https://raw.githubusercontent.com/adsblol/globe_history_{yr}/main/RELEASES.md').text
-        tags=re.findall(r'/releases/tag/(v(\d{4}\.\d\d\.\d\d)-planes-readsb-((?:prod|staging|test)-\d+))#',index)
+        index=archive_text(f'adsblol/globe_history_{yr}','main','RELEASES.md')
+        tags=re.findall(r'\(([\d.]+) (?:MiB|MB)\)\]\(https://github.com/adsblol/globe_history_\d+/releases/tag/(v(\d{4}\.\d\d\.\d\d)-planes-readsb-((?:prod|staging|test)-\d+(?:tmp)?))#',index)
         if not tags:raise ValueError('empty archive index '+str(yr))
-        for tag,date,kind in tags:
+        for size,tag,date,kind in tags:
+            if float(size)<=0:continue
             day=date.replace('.','-')
-            choices[day].append((['prod','staging','test'].index(kind.split('-')[0]),int(kind.split('-')[1]),int(day[:4])!=yr,yr,tag))
+            choices[day].append((5*kind.endswith('tmp')+['prod','staging','test'].index(kind.split('-')[0]),int(kind.split('-')[1].removesuffix('tmp')),int(day[:4])!=yr,yr,tag))
     return {d:sorted(a) for d,a in sorted(choices.items()) if '2023-01-01'<=d<='2026-12-31'}
 def release(day,choices):
     for _,_,_,yr,tag in choices:
@@ -86,7 +92,7 @@ def scenes(day):
     output('STAC',[day,len(items),len(db)])
     return db
 
-marine=sorted([(shape(z['geometry']),z['properties']['name']) for z in get('https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_geography_marine_polys.geojson').json()['features']],key=lambda s:s[0].area)
+marine=sorted([(shape(z['geometry']),z['properties']['name']) for z in json.loads(archive_text('nvkelso/natural-earth-vector','master','geojson/ne_10m_geography_marine_polys.geojson'))['features']],key=lambda s:s[0].area)
 def sea(x,y):
     # The Natural Earth label polygon for Geographe Bay extends far north of Bunbury.
     # This subset is in the open Indian Ocean west of Rottnest, west of 115.32 degrees E.
