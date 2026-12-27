@@ -1,0 +1,63 @@
+name: Verify ocean collocation sources
+on:
+  push:
+    paths:
+      - '.github/workflows/ocean-sources.yml'
+      - 'ocean_match.py'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record test job ID
+        id: handle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[0].id')
+          echo "job=$id" >> "$GITHUB_OUTPUT"
+      - name: Test catalog, flight and cloud metadata on public archives
+        run: |
+          mkdir -p results
+          python -u - <<'PY' | tee results/interfaces.txt
+          import json, urllib.request, urllib.parse, gzip, struct, xml.etree.ElementTree as ET
+          def read(url):
+              return urllib.request.urlopen(url,timeout=40).read()
+          params=dict(collections='sentinel-2-l2a',bbox='139.2,32.1,143,37',datetime='2023-09-01T00:00:00Z/2023-09-30T23:59:59Z',limit=100,query=json.dumps({'eo:cloud_cover':{'gt':90}}))
+          try:
+              f=json.loads(read('https://earth-search.aws.element84.com/v1/search?'+urllib.parse.urlencode(params)))['features']
+              print('STAC',len(f))
+              for x in f[:4]:
+                  print(x['id'],x['properties']['datetime'],x['properties']['eo:cloud_cover'])
+              if f: print(sorted(f[0]['properties']))
+          except Exception as e: print('STAC',str(e))
+          for host in ['adsb.lol','globe.adsb.fi']:
+              try:
+                  raw=read('https://'+host+'/globe_history/2023/09/09/heatmap/03.bin.ttf')
+                  if raw.startswith(bytes([31,139])): raw=gzip.decompress(raw)
+                  n=struct.unpack_from('<I',raw)[0]
+                  print(host,len(raw),n,struct.unpack_from('<IIII',raw,n*16))
+              except Exception as e: print(host,str(e))
+          for bucket,prefix in [('noaa-himawari9','AHI-L2-FLDK-Clouds/2023/09/09/0130/'),('noaa-goes16','ABI-L2-ACHA2KMF/2023/252/15/')]:
+              try:
+                  root=ET.fromstring(read('https://'+bucket+'.s3.amazonaws.com/?list-type=2&prefix='+prefix))
+                  print(bucket,[x.text for x in root.findall('.//{*}Key') if 'CHGT' in x.text or 'ACHA' in x.text][:2])
+              except Exception as e: print(bucket,str(e))
+          PY
+      - name: Run collocation integration cases
+        if: hashFiles('ocean_match.py') != ''
+        run: |
+          pip -q install numpy requests shapely pyproj netCDF4 rasterio global-land-mask
+          python -u ocean_match.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocean-test-${{ steps.handle.outputs.job }}
+          path: results/
+          retention-days: 2
