@@ -1,0 +1,25 @@
+name: Historical multi-ocean collocations
+on:
+  push:
+    paths:
+      - '.github/workflows/historical.yml'
+permissions:
+  contents: read
+jobs:
+  ocean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        part: [2, 5, 8, 3, 6, 9, 0, 1, 7, 4, 10, 11, 14, 15, 13, 12]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Match archived trajectories and sample meteorological heights
+        run: |
+          mkdir -p results
+          pip -q install numpy requests shapely pyproj netCDF4 rasterio global-land-mask orjson
+          python -u multiyear.py ${{ matrix.part }}
