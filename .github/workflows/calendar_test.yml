@@ -11,9 +11,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - day: '2023-12-31'
-            year: '2024'
-            split: 0
           - day: '2025-12-31'
             year: '2026'
             split: 1
@@ -30,6 +27,11 @@ jobs:
           day='${{ matrix.day }}'
           index=cs.catalog()
           assert '2024-02-29' in index and '2026-05-06' not in index
+          assert index['2025-06-01'][0][-1].endswith('tmp')
+          assert 'staging' in index['2023-03-10'][0][-1]
+          assert index['2024-12-31'][0][-2]==2025
+          assert index['2023-12-31'][0][-2]==2024
+          print('INDEX_COUNTS',len(index))
           tag,files=cs.release(day,index[day])
           assert 'history_${{ matrix.year }}/' in tag
           assert int(len(files)>1)==${{ matrix.split }}
