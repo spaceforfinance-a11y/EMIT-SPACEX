@@ -1,8 +1,6 @@
 name: Western Australia ocean geography check
 on:
-  push:
-    paths:
-      - '.github/workflows/western.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
