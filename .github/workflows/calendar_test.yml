@@ -1,0 +1,55 @@
+name: Calendar scanner archive boundary regression
+on:
+  push:
+    paths: ['.github/workflows/calendar_test.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - day: '2023-12-31'
+            year: '2024'
+            split: 0
+          - day: '2025-12-31'
+            year: '2026'
+            split: 1
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise single and multipart sources, pagination and checkpoint replay
+        run: |
+          pip install -q requests numpy orjson shapely netCDF4 pyproj global-land-mask rasterio
+          python -u - <<'PY'
+          import calendar_scan as cs,json,tempfile
+          day='${{ matrix.day }}'
+          index=cs.catalog()
+          assert '2024-02-29' in index and '2026-05-06' not in index
+          tag,files=cs.release(day,index[day])
+          assert 'history_${{ matrix.year }}/' in tag
+          assert int(len(files)>1)==${{ matrix.split }}
+          assert cs.sea(115.25,-9.05)[0]=='Indian Ocean'
+          with tempfile.TemporaryDirectory() as td:
+              root=cs.Path(td)
+              ok=cs.process(day,index[day],root)
+              path=root/(day+'.json')
+              doc=json.loads(path.read_bytes())
+              assert doc['complete']==ok
+              data=dict(doc['records'])
+              assert data['STAC'][1]>0 and data['CENSUS'][2]>0
+              for name,r in doc['records']:
+                  if name!='MATCH':continue
+                  assert r['cloud']>90 and r['edge']>5000 and r['geom'] and r['off']
+                  assert len(r['scans'])==3 and len(r['urls'])==3
+                  assert all(x[8]=='adsb_icao' for x in r['ab'])
+                  assert all(a[0][0]==a[0][1] and a[0][4]>r['upper'] for a in r['scans'].values())
+              assert ok
+              before=path.stat().st_mtime_ns
+              assert cs.process(day,index[day],root)
+              assert path.stat().st_mtime_ns==before
+          PY
