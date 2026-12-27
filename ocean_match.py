@@ -57,7 +57,7 @@ mem=rasterio.io.MemoryFile(get('https://cdn.proj.org/us_nga_egm96_15.tif').conte
 egm=mem.open()
 geod=Geod(ellps='WGS84')
 def scenes(day):
-    boxes=['-89,22,-64,46','-129,26,-115,53','-163,16,-151,26','130,25,147,44','143,-43,156,-23','-14,43,9,62','-26,62,34,80','66,3,88,22','103,-9,124,24','-84,-37,-33,17','-20,22,0,42','-170,50,-130,68']
+    boxes=['-75.5,38.8,-71,41.5','-71.3,41,-68.5,44','-81,23,-78,28','-124,35.5,-122,38.7','138.5,32.5,143,36.5','150,-36.5,154,-32']
     db=defaultdict(list)
     def trybox(box):
         try:return region(day,box)
@@ -73,6 +73,7 @@ def flights(day,db):
     files=sorted(re.findall(r'href="([^"]+/download/[^"]+\.tar(?:\.[a-z]+)?)"',get(url).text))
     print('FILES',files)
     assert files
+    minutes={k[0] for k in db}
     matches={}
     with tempfile.TemporaryFile() as tmp:
         for link in files:
@@ -93,6 +94,7 @@ def flights(day,db):
                 n+=1;pts+=len(rows)
                 if n==1:print('FORMAT',v.name,str(rows[:2])[:520])
                 for k,a in enumerate(rows):
+                    if int(base+a[0])//60 not in minutes:continue
                     if len(a)<11 or a[9]!='adsb_icao' or a[6]&11 or a[3] in (None,'ground') or k+1==len(rows):continue
                     t0=base+a[0]
                     opts=db.get((int(t0)//60,math.floor(a[2]),math.floor(a[1])))
@@ -243,7 +245,46 @@ def clouds(batch):
         r=batch[k]
         output('CTH',[k,sat(r),vals])
 
-for day in ['2023-09-29','2023-06-21','2023-08-25','2023-10-09']:
+def bestdays():
+    regions={'JFK':[(-73.82,40.415),(-73.55,40.395),(-73.32,40.48),(-73.96,40.29),(-73.62,40.21)],'BOS':[(-70.65,42.26),(-70.57,42.5),(-70.48,42.18)],'MIA':[(-79.93,25.9),(-79.95,25.64),(-79.96,26.22)],'FLL':[(-79.91,26.05),(-79.93,26.18)]}
+    plans=defaultdict(list)
+    for key,pts in regions.items():
+        if key=='FLL':continue
+        xx,yy=zip(*pts)
+        box=','.join(map(str,(min(xx),min(yy),max(xx),max(yy))))
+        for period in [('2025-04-15','2025-09-30'),('2025-10-01','2025-12-30'),('2024-04-01','2024-09-30')]:
+            try:
+                p=dict(collections='sentinel-2-l2a',bbox=box,datetime=period[0]+'T00:00:00Z/'+period[1]+'T23:59:59Z',limit=150,query='{"eo:cloud_cover":{"gt":99.5}}')
+                for f in get('https://earth-search.aws.element84.com/v1/search',params=p).json()['features']:
+                    a=f['properties'];day=a['datetime'][:10]
+                    t=dt.datetime.fromisoformat(a['datetime'].replace('Z','+00:00')).timestamp()
+                    for x,y in pts:
+                        if shape(f['geometry']).buffer(-.08).contains(Point(x,y)):
+                            plans[day].append(dict(x=x,y=y,t=t,iso=a['datetime'],port=key))
+            except Exception:traceback.print_exc()
+    def grade(day):
+        pts=plans[day];r=pts[0];s=sat(r)
+        try:
+            tmp,url=frame(s,int(r['t']//600)*600)
+            if tmp is None:return
+            with tmp,netCDF4.Dataset(tmp.name) as nc:
+                qual=[]
+                for p in pts:
+                    if abs(r['t']-p['t'])>200:continue
+                    a=stats(nc,s,p)[0]
+                    if a[0]==a[1] and a[1]>=5:qual.append(a[2])
+                print('RANK',day,r['port'],qual)
+                if qual:return sum(max(z-6500,0) for z in qual),day
+        except Exception:traceback.print_exc()
+    rank=[]
+    for day in sorted(plans,key=lambda x:len(plans[x]),reverse=True)[:22]:
+        v=grade(day)
+        if v and v[0]>0:rank.append(v)
+        if len([a for a,d in rank if a>=12000])>=3:break
+    print('CHOICES',sorted(rank,reverse=True))
+    return [d for a,d in sorted(rank,reverse=True)[:3]]
+
+for day in bestdays():
     try:
         db=scenes(day)
         if not db:break
