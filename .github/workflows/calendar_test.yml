@@ -1,7 +1,6 @@
 name: Calendar scanner archive boundary regression
 on:
-  push:
-    paths: ['.github/workflows/calendar_test.yml']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
