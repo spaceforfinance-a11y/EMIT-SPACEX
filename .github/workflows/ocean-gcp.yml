@@ -60,4 +60,511 @@ jobs:
           allowed=call(job+':testIamPermissions',{'permissions':['run.jobs.run','run.jobs.runWithOverrides','run.executions.list']},token)
           if 'run.jobs.run' not in allowed.get('permissions',[]):sys.exit('No invoke permission')
           print('Granted job checks:', sorted(allowed['permissions']))
-          print('Preflight only. No dispatch.')
+          if 'run.jobs.runWithOverrides' not in allowed.get('permissions',[]):sys.exit('No override permission')
+          with open(env['GITHUB_EVENT_PATH']) as incoming:
+              head=json.load(incoming)['head_commit']
+          if (env['GITHUB_RUN_ATTEMPT']!='1' or head['message'].strip()!='Ocean visual review 01'
+              or head['id']!=env['GITHUB_SHA'] or env['OCEAN_BATCH']!='0015'):
+              print('Check only. No dispatch.')
+              sys.exit(0)
+          # The only worker is in Cloud Run. No observation data is exchanged with this runner.
+          worker = r"""import datetime as dt
+          import json, math, os, re, subprocess, sys, time
+          import urllib.request as http
+          import urllib.parse as parse
+          from urllib.error import HTTPError
+          
+          start = time.monotonic()
+          if os.environ.get("CLOUD_RUN_TASK_COUNT") != "4" or os.environ.get("CLOUD_RUN_TASK_INDEX") not in ("0","1","2","3"):
+              sys.exit(1)
+          metadata = "http://metadata.google.internal/computeMetadata/v1/"
+          def meta(key):
+              r = http.Request(metadata + key, headers={"Metadata-Flavor":"Google"})
+              with http.urlopen(r, timeout=8) as response:
+                  return response.read().decode().strip()
+          
+          project = meta("project/project-id")
+          if meta("project/numeric-project-id") != "1055994576792" or os.environ.get("CLOUD_RUN_JOB") != "ocean-scan":
+              sys.exit(1)
+          if meta("instance/service-accounts/default/email") != "ocean-cpu-v1@" + project + ".iam.gserviceaccount.com":
+              sys.exit(1)
+          writer = "ocean-sheets-v1@" + project + ".iam.gserviceaccount.com"
+          if writer != os.environ["OCEAN_WRITER"]:
+              sys.exit(1)
+          
+          def api(url, bearer, data=None):
+              headers={"Authorization":"Bearer "+bearer, "Content-Type":"application/json"}
+              request = http.Request(url, headers=headers, data=None if data is None else json.dumps(data).encode())
+              with http.urlopen(request, timeout=18) as response:
+                  return json.load(response)
+          
+          def explain(stage,exc):
+              cause=exc.__cause__ or exc.__context__ or exc
+              code=getattr(getattr(cause,"resp",None),"status",None) or getattr(cause,"code","")
+              s=str(exc).splitlines()[0] if str(exc).strip() else ""
+              s=re.sub(r"https?://[^\s]+|[^\s]+@[^\s]+|[A-Za-z0-9_\-]{25,}","[redacted]",s)
+              s=re.sub(r"(?i)(token|bearer|secret|password|key)\s*[:= ]\s*.*","[redacted]",s)
+              s=re.sub(r"\d{8,}","[id]",s)
+              return (stage+" "+type(exc).__name__+" "+str(code)+" "+s)[:230]
+          
+          def denied(exc):
+              c=exc.__cause__ or exc.__context__ or exc
+              code=getattr(getattr(c,"resp",None),"status",None) or getattr(c,"code",None)
+              return code in (401,403,429) or any(k in str(exc).lower() for k in ("permission denied","unauthorized","quota exceeded","not authorized","not registered"))
+          
+          
+          import queue, threading, collections, tempfile
+          from concurrent.futures import ThreadPoolExecutor
+          import xml.etree.ElementTree as ET
+          task=int(os.environ['CLOUD_RUN_TASK_INDEX'])
+          if int(os.environ.get('CLOUD_RUN_TASK_ATTEMPT','0'))!=0:sys.exit(0)
+          base="https://sheets.googleapis.com/v4/spreadsheets/"+os.environ["OCEAN_SHEET"]+"/values"
+          valid_until=0
+          def sheets(url,body=None):
+              global valid_until,token
+              for n in range(5):
+                  try:
+                      if time.monotonic()>valid_until:
+                          cpu=json.loads(meta("instance/service-accounts/default/token"))["access_token"]
+                          token=api("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"+writer+":generateAccessToken",cpu,
+                                   {"scope":["https://www.googleapis.com/auth/spreadsheets"],"lifetime":"3600s"})["accessToken"]
+                          valid_until=time.monotonic()+2300
+                      return api(base+url,token,body)
+                  except Exception as ex:
+                      if n==4:raise
+                      if getattr(ex,'code',0)==401:valid_until=0
+                      time.sleep(2**n)
+          def utc(t):return dt.datetime.fromtimestamp(t,dt.timezone.utc)
+          def iso():return utc(time.time()).isoformat(timespec='seconds')
+          def stamp(t):return dt.datetime.fromisoformat(t.replace('Z','+00:00')).timestamp()
+          def timeok():return time.monotonic()-start<14100
+          def read(area):
+              return sheets('/'+parse.quote(area,safe='')+'?valueRenderOption=UNFORMATTED_VALUE').get('values',[])
+          def update(ranges):
+              data=[{"range":addr,"values":vs} for addr,vs in ranges]
+              sheets(':batchUpdate',{"valueInputOption":"RAW","data":data})
+          meter=[task,os.environ.get("CLOUD_RUN_EXECUTION",""),iso(),"读取",0,0,0,0,0,"","",iso()]
+          def send(changes=[]):
+              meter[-1]=iso()
+              update(changes+[("'飞机形态进度'!A"+str(3+task),[meter])])
+          if read("'飞机形态进度'!B"+str(3+task)):sys.exit(0)
+          send()
+          def fail(loc,exc):
+              meter[3]="中止"
+              meter[9]=explain(loc,exc)
+              send()
+              sys.exit(0)
+          try:
+              rows=[]
+              reuse={}
+              tracks={}
+              first=read("'全波段进度'!A3:F6")
+              if len(first)!=4 or any(z[3]!="已中断" for z in first):raise RuntimeError("prior job changed")
+              for a in range(0,9467,1600):
+                  b=min(9467,a+1600)
+                  lo=a+(b-a)*task//4
+                  hi=a+(b-a)*(task+1)//4
+                  block=read("'S2逐点实测'!A%d:BD%d"%(lo+2,hi+1))
+                  ed=read("'联合证据'!Q%d:S%d"%(lo+2,hi+1))
+                  if len(block)!=hi-lo or len(ed)!=hi-lo:raise ValueError("input count")
+                  old=read("'全波段筛查'!A%d:BC%d"%(lo+2,hi+1))
+                  track=read("'联合证据'!AV%d:BA%d"%(lo+2,hi+1))
+                  for i,(r,e) in enumerate(zip(block,ed)):
+                      if r[0]!=lo+i+1 or r[3]!=e[0] or not re.fullmatch(r"S2[ABC]_MSIL2A_\d{8}T\d{6}_N\d{4}_R\d{3}_T\d{2}[A-Z]{3}_\d{8}T\d{6}\.SAFE",r[3]):raise ValueError("input key")
+                      r=(r+[""]*56)[:56]
+                      wide=r[4]=="逐点已读" and isinstance(r[41],(float,int)) and r[41]>0 and r[37]==r[41] and r[40]==0
+                      radius=6200+math.ceil(r[22]) if isinstance(r[22],(float,int)) else 0
+                      z=r[:3]+["待核","是" if wide else ("否" if r[4]=="逐点已读" else "缺测"),radius]+[""]*49
+                      z[39:45]=[r[22],e[2],r[47],r[3],r[43],r[42]]
+                      z[49:55]=[r[45],r[46],r[37],r[41],r[53],r[54]]
+                      k=r[0]
+                      tracks[k]=track[i]+[r[23],r[24]]
+                      entry=old[i] if i<len(old) else []
+                      if entry:
+                          if len(entry)<43 or entry[0]!=k or entry[1]!=r[1] or entry[42]!=r[3]:raise ValueError("old key")
+                          if entry[3]!="计算待核":
+                              reuse[k]=(entry+[""]*55)[:55]
+                              z=reuse[k]
+                      rows.append(z)
+              meter[4]=len(rows)
+              meter[3]="依赖"
+              send()
+          except Exception as ex:fail("输入",ex)
+          def install(*libs):
+              subprocess.run([sys.executable,"-m","pip","install","--disable-pip-version-check","--quiet","--no-input",
+                "--only-binary=:all:","--no-cache-dir","--retries","2","--timeout","24",*libs],
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=180,check=True)
+          
+          try:
+              install("earthengine-api==1.6.12")
+              import ee,google.auth
+              cred,_=google.auth.default()
+              ee.Initialize(credentials=cred,project=project)
+              if hasattr(ee.data,"setMaxRetries"):ee.data.setMaxRetries(1)
+              ee.data.setDeadline(65000)
+              if ee.Number(2).add(3).getInfo()!=5:raise ValueError("identity")
+          except Exception as ex:fail("GEE",ex)
+          
+          levels=[(["B2","B3","B4","B8"],2,200),(["B5","B6","B7","B8A","B11","B12"],1,100),(["B1","B9","B10"],1,20)]
+          names=[n for bands,_,_ in levels for n in bands]
+          limits=[k for bands,_,k in levels for n in bands]
+          p1="COPERNICUS/S2_HARMONIZED/"
+          p2="COPERNICUS/S2_SR_HARMONIZED/"
+          def available(z):
+              return (z[4]!="缺测" and 6200<=z[5]<12000 and abs(z[49])<90 and abs(z[50])<=180 and
+                  all(re.fullmatch(r"\d{8}T\d{6}_\d{8}T\d{6}_T\d{2}[A-Z]{3}",s or "") and s.endswith("_"+z[42].split("_")[5]) for s in z[43:45]))
+          def filt(im,k):
+              return im.subtract(im.convolve(ee.Kernel.square(k,"pixels",True)))
+          def probe(z):
+              pt=ee.Geometry.Point([z[50],z[49]])
+              raw=ee.Image(p1+z[43])
+              out=[]
+              for bands,k,th in levels:
+                  img=raw.select(bands).toDouble()
+                  proj=img.select(0).projection()
+                  xy=ee.Image.pixelCoordinates(proj)
+                  def at(x):
+                      return x.reduceRegion(reducer=ee.Reducer.first(),geometry=pt,crs=proj,maxPixels=20)
+                  t=at(xy)
+                  dx=xy.select("x").subtract(ee.Number(t.get("x"))).abs()
+                  dy=xy.select("y").subtract(ee.Number(t.get("y"))).abs()
+                  pattern=(dx.lte(1).And(dy.eq(0)) if k==2 else dx.eq(0).And(dy.eq(0))).multiply(th*2.5)
+                  base=filt(img,k)
+                  plus=filt(img.add(pattern),k).subtract(base).rename(bands)
+                  minus=filt(img.subtract(pattern),k).subtract(base).rename(bands)
+                  out.append(ee.Dictionary({"a":at(plus),"b":at(minus),"c":at(base.rename(bands))}))
+              d=ee.List(out).getInfo()
+              actual=[]
+              for (bands,k,th),v in zip(levels,d):
+                  expected=th*2.5*(1-(3/25 if k==2 else 1/9))
+                  for n in bands:
+                      if abs(v["a"][n]-expected)>.1 or abs(v["b"][n]+expected)>.1:raise ValueError("injection response out of range")
+                      actual.append([n,round(v["c"][n],4),round(v["a"][n],4),round(v["b"][n],4)])
+              return actual
+          def build(z,simple=False):
+              point=ee.Geometry.Point([z[50],z[49]])
+              small=point.buffer(5000,1)
+              outer=point.buffer(z[5],1)
+              img=ee.Image(p1+z[43])
+              scl=ee.Image(p2+z[44]).select("SCL").unmask(0,False)
+              flag=scl.neq(8).And(scl.neq(9)).rename("notCloud")
+              out=[]
+              for j,(bands,k,th) in enumerate(levels):
+                  im=img.select(bands)
+                  proj=im.select(0).projection()
+                  padded=im.unmask(65535,False).toFloat()
+                  invalid=padded.reduce(ee.Reducer.max()).gte(65535).toFloat()
+                  bad=invalid.convolve(ee.Kernel.square(k,"pixels",True)).gt(0).rename("bad")
+                  sig=filt(padded,k).abs().rename(bands).addBands(bad)
+                  if j==1:sig=sig.addBands(flag)
+                  def peak(x,region):
+                      return x.reduceRegion(reducer=ee.Reducer.max(),geometry=region,crs=proj,maxPixels=60000000,tileScale=2 if simple else 1)
+                  if simple:
+                      out.append(ee.Dictionary({"i":peak(sig,small),"o":peak(sig,outer)}))
+                  else:
+                      sn=bands+["bad"]+(["notCloud"] if j==1 else [])
+                      grid=sig.addBands(sig.clip(small).rename(["i"+s for s in sn]))
+                      out.append(peak(grid,outer))
+              return ee.List(out)
+          def unpack(z,d,simple=False):
+              if len(d)!=3:raise ValueError("projection groups")
+              for q in (0,1):
+                  ds=[v["o" if q else "i"] for v in d] if simple else d
+                  prefix="" if q or simple else "i"
+                  good=[v[prefix+"bad"]==0 for v in ds]
+                  cloud=ds[1][prefix+"notCloud"]==0
+                  if not q and cloud!=(z[4]=="是"):z[47]="两次 5 km 云分类边界有差异"
+                  if q:z[6]="是" if cloud and z[4]=="是" else "否"
+                  z[7+q]=sum(good)
+                  result=[v[prefix+n] if g else "" for (bands,k,t),v,g in zip(levels,ds,good) for n in bands]
+                  pos=13+13*q
+                  z[pos:pos+13]=[round(x,4) if isinstance(x,(int,float)) else "" for x in result]
+                  if not all(good):
+                      z[11+q]="范围缺测"
+                      continue
+                  if any(not isinstance(x,(float,int)) or not math.isfinite(x) for x in result):raise ValueError("band value")
+                  z[9+q]=round(max(x/t for x,t in zip(result,limits)),7)
+                  hits=[n for n,x,t in zip(names,result,limits) if x>=t]
+                  z[45+q]=",".join(hits)
+                  z[11+q]="云覆盖不足" if not cloud or z[4]!="是" else ("异常待归因" if hits else "全云且低于阈值")
+              if z[7]==3 and z[8]==3 and any(y+.05<x for x,y in zip(z[13:26],z[26:39])):raise ValueError("region consistency")
+              z[3]="已计算" if z[7]==3 and z[8]==3 else "部分区域缺测"
+          
+          
+          def extract(z,alt=False):
+              pt=ee.Geometry.Point([z[50],z[49]])
+              roi=pt.buffer(z[5]+100,1)
+              names10=levels[0][0]
+              im=ee.Image(p1+z[43]).select(names10)
+              proj=im.select(0).projection()
+              xy=ee.Image.pixelCoordinates(proj).toInt()
+              centre=xy.reduceRegion(reducer=ee.Reducer.first(),geometry=pt,crs=proj,maxPixels=30)
+              signal=filt(im.toFloat(),2).rename(names10)
+              sign=signal.gt(0).add(1).toInt16()
+              mask=signal.abs().gte(100)
+              if not alt:
+                  count=sign.updateMask(mask).connectedPixelCount(51,True)
+                  keep=mask.And(count.gte(3)).And(count.lte(50))
+              else:
+                  count=mask.toFloat().convolve(ee.Kernel.square(1,"pixels",False))
+                  keep=mask.And(count.gte(2))
+              labels=sign.add(signal.abs().gte(200).multiply(2)).updateMask(keep).unmask(0,False).toInt()
+              code=labels.select(0)
+              for i in (1,2,3):
+                  code=code.add(labels.select(i).multiply(8**i))
+              # Only vector support of thresholded objects. No radiances, images or thumbnails.
+              catalog=xy.addBands(code.rename("obj")).updateMask(code.gt(0))
+              info=catalog.reduceRegion(reducer=ee.Reducer.toList(3),geometry=roi,crs=proj,maxPixels=60000000,tileScale=2 if alt else 1)
+              a=ee.List(ee.Algorithms.If(info.get("list"),info.get("list"),ee.List([])))
+              return ee.Dictionary({"k":info.keys(),"c":centre,"n":a.size(),"p":a.slice(0,14000)})
+          def radar(z):
+              t0,t1,y0,x0,y1,x1,yl,xl=tracks[z[0]]
+              rad=math.radians
+              y=z[49]
+              N=(y1-y0)*111195
+              E=(((x1-x0)+180)%360-180)*111195*math.cos(rad(y))
+              sp=math.hypot(N,E)/max(t1-t0,.001)
+              az=math.degrees(math.atan2(E,N))%360
+              cm=int(z[42].split("_")[5][1:3])*6-183
+              conv=math.atan(math.tan(rad(z[50]-cm))*math.sin(rad(y)))
+              ge=((xl-z[50]+180)%360-180)*111195*math.cos(rad(y))
+              gn=(yl-y)*111195
+              return az,sp,conv,ge,gn
+          def rating(points,theta):
+              c,s=math.cos(theta),math.sin(theta)
+              uv=[(x*s+y*c,x*c-y*s) for x,y in points]
+              hi=max(u for u,v in uv)
+              lo=min(u for u,v in uv)
+              right=max(v for u,v in uv)
+              left=min(v for u,v in uv)
+              L=hi-lo+1
+              W=right-left+1
+              if L<3.7 or L>9.8 or W<3.5 or W>10 or W/L<.54 or W/L>1.45:return (0,0)
+              if len(points)/(W*L)>.84:return (0,0)
+              # Body, two swept half-wings and aft horizontal stabilizer.
+              tip1=tip2=R=A=T1=T2=0
+              inside=0
+              for u,v in uv:
+                  u-=(lo+hi)/2
+                  v-=(right+left)/2
+                  y=abs(v)
+                  body=(y<=.78)
+                  wing=abs(u-(.11*L-.43*y))<=.83 and y>.55
+                  tail=abs(u+.35*L+.18*y)<.78 and .56<y<.31*W+.25
+                  if body and u>.22*L:tip1=1
+                  if body and u<-.22*L:tip2=1
+                  if wing and v>.245*W:R=1
+                  if wing and v<-.245*W:A=1
+                  if tail and v>0:T1=1
+                  if tail and v<0:T2=1
+                  inside+=int(body or wing or tail)
+              arms=tip1+tip2+R+A
+              sc=.50*inside/len(points)+.095*arms+.04*(T1+T2)+.04*max(0,1-abs(W/L-.93))
+              return (round(sc,4) if arms==4 else round(min(.69,sc),4),T1+T2)
+          def score(points,theta):
+              return max(rating(points,theta+d) for d in (-.21,0,.21))
+          def describe(z,d,alt,vr):
+              if "list" not in d["k"] or len(d["p"])!=min(14000,d["n"]):raise ValueError("catalog format")
+              cx,cy=d["c"]["x"],d["c"]["y"]
+              sets=[{} for _ in range(4)]
+              for x,y,m in d["p"]:
+                  code=int(m)
+                  for b in range(4):
+                      q=(code>>(3*b))&7
+                      if q:sets[b][(int(x-cx),int(cy-y))]=q
+              az,sp,conv,ge,gn=radar(z)
+              theta=math.radians(az)-conv
+              vr[7:9]=[round(az,2),round(sp,1)]
+              vr[32]=round(math.degrees(theta)%360,2)
+              vr[10]=d["n"]
+              partial=d["n"]>14000
+              objects=[]
+              byband=[0]*4
+              for b,cells in enumerate(sets):
+                  unseen=set(cells)
+                  while unseen:
+                      first=unseen.pop()
+                      comp=[first]
+                      sign=cells[first]%2
+                      for x,y in comp:
+                          for i in (x-1,x,x+1):
+                              for j in (y-1,y,y+1):
+                                  if (i,j) in unseen and cells[i,j]%2==sign:
+                                      unseen.remove((i,j))
+                                      comp.append((i,j))
+                      n=len(comp)
+                      if not 3<=n<=50:continue
+                      xx=sum(x for x,y in comp)/n
+                      yy=sum(y for x,y in comp)/n
+                      if math.hypot(xx,yy)*10>z[5]:continue
+                      byband[b]+=1
+                      if n<6 or n>39:continue
+                      if max(max(q)-min(q) for q in zip(*comp))>10:continue
+                      rel=[(x-xx,y-yy) for x,y in comp]
+                      a,ta=score(rel,theta)
+                      f,tf=score(rel,theta+math.pi/4)
+                      if max(a,f)==0:continue
+                      peak=any(cells[p]>2 for p in comp)
+                      match=int(a>=.86 and a-f>=.10 and peak)
+                      ctrl=int(f>=.86 and f-a>=.10 and peak)
+                      common=sum(1 for k,b2 in enumerate(sets) if k!=b and sum(int(p in b2 and b2[p]%2==sign) for p in comp)>=n*.5)
+                      e=10*(xx*math.cos(conv)+yy*math.sin(conv))
+                      north=10*(yy*math.cos(conv)-xx*math.sin(conv))
+                      ix=min(x for x,y in comp)
+                      iy=max(y for x,y in comp)
+                      coords=sorted([x-ix+16*(iy-y) for x,y in comp])
+                      objects.append(dict(b=names[b],sgn="暗" if sign else "亮",n=n,s=a,r=f,t=ta,w=common,e=round(e),y=round(north),d=round(math.hypot(e-ge,north-gn)),p=int(peak),a=match,c=ctrl,m=coords))
+              vr[34:38]=byband
+              vr[11]=sum(byband)
+              vr[12:14]=[sum(o[k] for o in objects) for k in ("a","c")]
+              vr[41:43]=[sum(o[k] for o in objects if not o["w"]) for k in ("a","c")]
+              vr[44:46]=[sum(o[k] for o in objects if math.hypot(o["e"],o["y"])<=5000) for k in ("a","c")]
+              objects.sort(key=lambda o:(o["a"],not o["w"],o["s"],o["p"],-o["d"]),reverse=True)
+              if objects:
+                  best=objects[0]
+                  vr[14:23]=[best[k] for k in ("b","sgn","n","s","r","e","y","d","w")]
+              vr[24]=json.dumps(objects[:6],separators=(",",":"),ensure_ascii=False)
+              vr[43]="局部相邻" if alt else "连通域"
+              vr[3]="候选截断" if partial else ("轨迹待核" if not 20<=sp<=380 else "已筛查")
+              vr[23]="证据不足" if vr[3]!="已筛查" else ("形似待核" if vr[41] else ("仅共位形似" if vr[12] else "未见达标机形"))
+          
+          packs=[{},{}]
+          last=time.monotonic()
+          def startrow(z):
+              vr=z[:3]+["待核",z[4],z[6],z[5]]+[""]*39
+              vr[9]=z[11]
+              vr[25:30]=[z[41],z[42],z[43],z[49],z[50]]
+              vr[38:41]=[z[12],z[53],z[54]]
+              vr[23]="证据不足"
+              if z[8]==3:vr[33]=sum(t>=200 for t in z[26:30])
+              return vr
+          def put(z,vr):
+              if z[0] not in reuse:
+                  z[48]=iso()
+                  packs[0][z[0]]=z
+                  meter[6]+=int(isinstance(z[7],int))
+              vr[31]=iso()
+              packs[1][z[0]]=vr
+              meter[5]+=1
+              meter[7]+=int(vr[3]=="已筛查")
+              meter[8]+=int(vr[23]=="形似待核")
+          def flush(extra=None):
+              global last
+              changes=[]
+              for name,pack in zip(("全波段筛查","飞机形态逐例"),packs):
+                  prev=None
+                  for n in sorted(pack):
+                      if n!=prev:changes.append(("'"+name+"'!A"+str(n+1),[]))
+                      prev=n+1
+                      changes[-1][1].append(pack[n])
+              send(changes+(extra or []))
+              for pack in packs:pack.clear()
+              last=time.monotonic()
+          def fatal(ex):
+              return any(b in str(ex).lower() for b in ["permission denied","serviceusage.services.use","daily quota","not registered","not authorized","unauthenticated","user eecu","eecu-time","billing disabled"])
+          def slow(z):
+              ans={}
+              if z[0] not in reuse:
+                  for i in (False,True):
+                      try:
+                          ans["metrics"]=build(z,i).getInfo()
+                          ans["simple"]=i
+                          break
+                      except Exception as ex:
+                          if fatal(ex):raise
+                          ans["merr"]=explain("区域",ex)
+              for a in (False,True):
+                  try:
+                      ans["objects"]=extract(z,a).getInfo()
+                      ans["alt"]=a
+                      break
+                  except Exception as ex:
+                      if fatal(ex):raise
+                      ans["verr"]=explain("形态",ex)
+              return ans
+          def query(group):
+              if not timeok():return []
+              try:
+                  requests=[]
+                  for z in group:
+                      obj={"objects":extract(z)}
+                      if z[0] not in reuse:obj["metrics"]=build(z)
+                      requests.append(ee.Dictionary(obj))
+                  answer=ee.List(requests).getInfo()
+                  if len(answer)!=len(group):raise ValueError("batch size")
+                  return answer
+              except Exception as ex:
+                  if fatal(ex):raise
+                  if "429" in str(ex) or "quota" in str(ex).lower():time.sleep(7+task)
+                  if len(group)>1:
+                      mid=len(group)//2
+                      return query(group[:mid])+query(group[mid:])
+                  return [slow(group[0])]
+          def run():
+              queue=[]
+              for z in rows:
+                  if available(z):queue.append(z)
+                  else:
+                      v=startrow(z)
+                      v[3]="无唯一 L2A" if z[4]=="缺测" else ("无唯一 L1C" if not z[43] else "几何待核")
+                      put(z,v)
+              queue.sort(key=lambda z:(z[4]!="是",z[0] not in reuse,z[40]<=z[5]+150,z[42],z[0]))
+              meter[3]="注入检查"
+              flush()
+              for item in [v for v in queue if v[0] not in reuse][:5]:
+                  try:
+                      qc=probe(item)
+                      if len(qc)!=13:raise ValueError("probe count")
+                      break
+                  except Exception as ex:
+                      meter[10]=explain("注入",ex)
+                      if fatal(ex):raise
+              else:raise RuntimeError("injection failed")
+              meter[3]="形态筛查"
+              meter[9]="已校验正负增量"
+              flush([("'飞机形态进度'!A"+str(10+task),[[task,item[0],json.dumps(qc,separators=(",",":"))]])])
+              errors=0
+              ptr=0
+              while ptr<len(queue) and timeok():
+                  batch=queue[ptr:ptr+(1 if ptr<2 else 2)]
+                  for z,ans in zip(batch,query(batch)):
+                      if z[0] not in reuse:
+                          fresh=z[:]
+                          try:
+                              if "metrics" not in ans:raise ValueError(ans.get("merr","region failure"))
+                              unpack(fresh,ans["metrics"],ans.get("simple",False))
+                              z=fresh
+                          except Exception as ex:
+                              z[3]="计算待核"
+                              z[47]=explain("统计",ex)
+                              meter[10]=z[47]
+                      v=startrow(z)
+                      try:
+                          if "objects" not in ans:raise ValueError(ans.get("verr","catalog failure"))
+                          describe(z,ans["objects"],ans.get("alt",False),v)
+                          if z[8]!=3:
+                              v[23]="范围待核"
+                          errors=0
+                      except Exception as ex:
+                          v[3]="形态待核"
+                          v[30]=explain("轮廓",ex)
+                          v[23]="证据不足"
+                          meter[10]=v[30]
+                          errors+=1
+                      put(z,v)
+                      if errors>=12:raise RuntimeError("visual errors")
+                  ptr+=len(batch)
+                  if ptr<=2 or time.monotonic()-last>24 or len(packs[1])>=40:flush()
+          try:
+              run()
+              meter[3]="执行结束" if meter[5]==meter[4] else "时间上限"
+          except Exception as ex:
+              meter[9]=explain("执行",ex)
+              meter[3]="已中断"
+          flush()
+          """
+          compile(worker, '<single-run>', 'exec')
+          print('Visual syntax OK',flush=True)
+          request_body={'overrides':{'taskCount':4,'timeout':'14400s','containerOverrides':[{'args':['-c',worker]}]}}
+          op=call(job+':run',request_body,token)
+          print('Accepted operation:',op['name'].split('/')[-1],flush=True)
