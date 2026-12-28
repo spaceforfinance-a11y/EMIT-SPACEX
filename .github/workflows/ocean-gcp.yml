@@ -60,4 +60,13 @@ jobs:
           allowed=call(job+':testIamPermissions',{'permissions':['run.jobs.run','run.jobs.runWithOverrides','run.executions.list']},token)
           if 'run.jobs.run' not in allowed.get('permissions',[]):sys.exit('No invoke permission')
           print('Granted job checks:', sorted(allowed['permissions']))
-          print('Preflight only. No dispatch.')
+          # One deployment request per newly numbered commit. Replays and unrelated edits are inert.
+          with open(env['GITHUB_EVENT_PATH']) as incoming:
+              head=json.load(incoming)['head_commit']
+          serial=env['OCEAN_BATCH']
+          if (env['GITHUB_RUN_ATTEMPT']!='1' or not re.fullmatch('[0-9]{4}',serial)
+              or head['message'].strip()!='Ocean dispatch '+serial or head['id']!=env['GITHUB_SHA']):
+              print('Check only. No dispatch.')
+              sys.exit(0)
+          op=call(job+':run',{},token)
+          print('Accepted operation:',op['name'].split('/')[-1],flush=True)
