@@ -60,13 +60,190 @@ jobs:
           allowed=call(job+':testIamPermissions',{'permissions':['run.jobs.run','run.jobs.runWithOverrides','run.executions.list']},token)
           if 'run.jobs.run' not in allowed.get('permissions',[]):sys.exit('No invoke permission')
           print('Granted job checks:', sorted(allowed['permissions']))
-          # One deployment request per newly numbered commit. Replays and unrelated edits are inert.
+          if 'run.jobs.runWithOverrides' not in allowed.get('permissions',[]):sys.exit('No override permission')
           with open(env['GITHUB_EVENT_PATH']) as incoming:
               head=json.load(incoming)['head_commit']
-          serial=env['OCEAN_BATCH']
-          if (env['GITHUB_RUN_ATTEMPT']!='1' or not re.fullmatch('[0-9]{4}',serial)
-              or head['message'].strip()!='Ocean dispatch '+serial or head['id']!=env['GITHUB_SHA']):
+          if (env['GITHUB_RUN_ATTEMPT']!='1' or head['message'].strip()!='Ocean gap pilot 02'
+              or head['id']!=env['GITHUB_SHA'] or env['OCEAN_BATCH']!='0015'):
               print('Check only. No dispatch.')
               sys.exit(0)
-          op=call(job+':run',{},token)
+          # The only worker is in Cloud Run. No observation data is exchanged with this runner.
+          worker = r"""import datetime as dt
+          import json, math, os, re, subprocess, sys, time
+          import urllib.request as http
+          import urllib.parse as parse
+          from urllib.error import HTTPError
+
+          start = time.monotonic()
+          if os.environ.get("CLOUD_RUN_TASK_COUNT") != "1" or os.environ.get("CLOUD_RUN_TASK_INDEX") != "0":
+              sys.exit(1)
+          metadata = "http://metadata.google.internal/computeMetadata/v1/"
+          def meta(key):
+              r = http.Request(metadata + key, headers={"Metadata-Flavor":"Google"})
+              with http.urlopen(r, timeout=8) as response:
+                  return response.read().decode().strip()
+
+          project = meta("project/project-id")
+          if meta("project/numeric-project-id") != "1055994576792" or os.environ.get("CLOUD_RUN_JOB") != "ocean-scan":
+              sys.exit(1)
+          if meta("instance/service-accounts/default/email") != "ocean-cpu-v1@" + project + ".iam.gserviceaccount.com":
+              sys.exit(1)
+          writer = "ocean-sheets-v1@" + project + ".iam.gserviceaccount.com"
+          if writer != os.environ["OCEAN_WRITER"]:
+              sys.exit(1)
+
+          def api(url, bearer, data=None):
+              headers={"Authorization":"Bearer "+bearer, "Content-Type":"application/json"}
+              request = http.Request(url, headers=headers, data=None if data is None else json.dumps(data).encode())
+              with http.urlopen(request, timeout=18) as response:
+                  return json.load(response)
+
+          cpu = json.loads(meta("instance/service-accounts/default/token"))["access_token"]
+          writer_token = api("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/" + writer + ":generateAccessToken", cpu,
+                             {"scope":["https://www.googleapis.com/auth/spreadsheets"],"lifetime":"600s"})["accessToken"]
+          del cpu
+          tab = "'GEE云隙试验'!"
+          base = "https://sheets.googleapis.com/v4/spreadsheets/" + os.environ["OCEAN_SHEET"] + "/values"
+          def read(area):
+              return api(base + "/" + parse.quote(tab+area,safe="") + "?valueRenderOption=UNFORMATTED_VALUE", writer_token)["values"]
+          def update(ranges):
+              raw=[{"range":tab+address,"values":values} for address,values in ranges]
+              api(base + ":batchUpdate",writer_token,{"valueInputOption":"RAW","data":raw})
+
+          rows = read("A2:AK17")
+          if len(rows)!=16 or len(set(r[30] for r in rows))!=16:
+              sys.exit(1)
+          for i,r in enumerate(rows):
+              if (r[0]!=i+1 or r[5]!="待核｜GEE 授权" or any(r[6:17]) or any(r[34:]) or
+                  not (90<r[3]<=100 and r[20]<=r[21]<min(r[22:25]) and r[25]>5000 and r[4]>2000) or
+                  abs(min(r[22:25])-r[21]-r[4])>0.11 or not (-90<r[27]<90 and -180<=r[28]<=180) or
+                  min(r[18:20])<5 or r[2] not in ("GOES-16","GOES-18","GOES-19","葵花9号") or
+                  not re.fullmatch(r"S2[ABC]_MSIL2A_\d{8}T\d{6}_N\d{4}_R\d{3}_T\d{2}[A-Z]{3}_\d{8}T\d{6}\.SAFE",r[30])):
+                  sys.exit(1)
+
+          def pending(first,status):
+              if first<16:
+                  update([("F%d:F17"%(first+2),[[status]]*(16-first))])
+          pending(0,"已接单，修正版待核")
+          stage="客户端"
+          try:
+              subprocess.run([sys.executable,"-m","pip","install","--disable-pip-version-check","--quiet","--no-input",
+                              "--only-binary=:all:","--no-cache-dir","--retries","1","--timeout","12","earthengine-api==1.6.12"],
+                             stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=100,check=True)
+              import ee,google.auth
+              stage="默认身份"
+              cred,_=google.auth.default()
+              stage="初始化"
+              ee.Initialize(credentials=cred,project=project)
+              stage="客户端重试与超时"
+              if hasattr(ee.data,"setMaxRetries"):
+                  ee.data.setMaxRetries(1)
+              ee.data.setDeadline(30000)
+              stage="测试计算"
+              if ee.Number(2).add(3).getInfo()!=5:
+                  raise ValueError()
+          except Exception as exc:
+              detail=str(exc).lower()
+              if "403" in detail or "permission" in detail:
+                  stage="GEE 权限不足"
+              elif "429" in detail or "quota" in detail:
+                  stage="GEE 配额不足"
+              pending(0,"待核｜"+stage+" "+type(exc).__name__[:25])
+              sys.exit(1)
+
+          def scene(r):
+              lon,lat=r[28],r[27]
+              t=round(dt.datetime.fromisoformat(r[26]).timestamp()*1000)
+              product=r[30].removesuffix(".SAFE")
+              sat,_,time_id,pb,orbit,tile,_=product.split("_")
+              def inventory(collection):
+                  return (ee.ImageCollection(collection).filterDate(t-120000,t+120000)
+                          .filter(ee.Filter.eq("MGRS_TILE",tile[1:])).filter(ee.Filter.eq("SENSING_ORBIT_NUMBER",int(orbit[1:]))))
+              l2=inventory("COPERNICUS/S2_SR_HARMONIZED").filter(ee.Filter.inList("PRODUCT_ID",[product,product+".SAFE"]))
+              l1=inventory("COPERNICUS/S2_HARMONIZED").filter(ee.Filter.stringStartsWith("PRODUCT_ID",sat+"_MSIL1C_"+time_id+"_"))
+              def ids(c):
+                  return ee.Dictionary({"index":c.aggregate_array("system:index"),"time":c.aggregate_array("system:time_start")})
+              lookup=ee.Dictionary({"l1":ids(l1),"l2":ids(l2)}).getInfo()
+              if any(len(lookup[k][field])!=1 for k in ("l1","l2") for field in ("time","index")):
+                  return ["待核｜匹配 L1=%d L2=%d"%(len(lookup["l1"]["index"]),len(lookup["l2"]["index"]))],[]
+              pair=[lookup[k]["index"][0] for k in ("l1","l2")]
+              t1,t2=[lookup[k]["time"][0] for k in ("l1","l2")]
+              if max(abs(t1-t2),abs(t2-t),abs(t1-t))>1000:
+                  return ["待核｜目录时刻不符"],pair+[t2-t]
+              point=ee.Geometry.Point([lon,lat])
+              disk=point.buffer(5000,1)
+              sr=ee.Image(l2.first())
+              toa=ee.Image(l1.first())
+              bands=["B2","B3","B4","B8"]
+              scl=sr.select("SCL")
+              original=toa.select(bands)
+              ok10=original.mask().reduce(ee.Reducer.min()).gt(0).unmask(0,False)
+              raw=original.unmask(0,False)
+              classes=scl.unmask(0,False)
+              ok20=classes.gte(2).And(classes.lte(11))
+              water=classes.eq(6)
+              dark=(raw.select("B2").lt(2000).And(raw.select("B3").lt(1600))
+                    .And(raw.select("B4").lt(1200)).And(raw.select("B8").lt(1000)).And(ok10))
+              coord=ee.Image.pixelLonLat()
+              dx=coord.select("longitude").subtract(lon).multiply(111195*math.cos(math.radians(lat)))
+              dy=coord.select("latitude").subtract(lat).multiply(111195)
+              dist=dx.pow(2).add(dy.pow(2)).sqrt()
+              core=dist.lte(1000)
+              def region(img,pr,red):
+                  return img.reduceRegion(reducer=red,geometry=disk,crs=pr,scale=pr.nominalScale(),
+                                          maxPixels=2000000,tileScale=2)
+              a=ee.Image.cat(water.And(core).rename("w1"),water.rename("w5"),classes.eq(3).rename("sh"),
+                             ok20.rename("v"),ok20.Not().rename("bad20"))
+              b=ee.Image.cat(dark.And(core).rename("d1"),dark.rename("d5"),dark.And(water).rename("joint"),ok10.Not().rename("bad10"))
+              stats=ee.Dictionary({"qa":region(a,scl.projection(),ee.Reducer.sum().unweighted()),
+                                   "raw":region(b,original.select(0).projection(),ee.Reducer.sum().unweighted()),
+                                   "dist":region(dist.rename("m").updateMask(water),scl.projection(),ee.Reducer.min()),
+                                   "angles":toa.toDictionary(["MEAN_INCIDENCE_ZENITH_ANGLE_"+x for x in bands])}).getInfo()
+              vals={**stats["qa"],**stats["raw"]}
+              q={k:round(vals[k]) for k in ("w1","w5","sh","v","bad20","d1","d5","joint","bad10")}
+              nearest=round(stats["dist"]["m"]) if q["w5"] else ""
+              angles=list(stats["angles"].values())
+              parallax=round(r[20]*math.tan(math.radians(max(angles)))) if len(angles)==4 and all(isinstance(v,(float,int)) and 0<=v<30 for v in angles) else ""
+              status="未见两类提示｜待核"
+              if q["w5"] or q["d5"]:
+                  status="水体或暗像元｜待核"
+              if q["bad20"] or q["bad10"] or parallax=="" or q["v"]<170000:
+                  status="覆盖或角度不足｜待核"
+              return [status,nearest]+[q[k] for k in ("w1","w5","sh","v","bad20","d1","d5","joint","bad10")]+[parallax],pair+[t2-t]
+
+          for i,r in enumerate(rows):
+              if time.monotonic()-start>485:
+                  pending(i,"未计算｜时间上限")
+                  break
+              halt=False
+              try:
+                  values,assets=scene(r)
+              except Exception as exc:
+                  info=str(exc).lower()
+                  halt=any(k in info for k in ("403","429","quota","permission"))
+                  typ=type(exc).__name__[:24]
+                  if "timed out" in info or "timeout" in info:
+                      typ="请求超时"
+                  elif "memory limit" in info:
+                      typ="内存限制"
+                  elif "band" in info:
+                      typ="波段匹配"
+                  elif "projection" in info:
+                      typ="投影"
+                  values,assets=["待核｜权限或配额" if halt else "待核｜"+typ],[]
+              line=str(2+i)
+              if read("A"+line+":B"+line)[0]!=r[:2]:
+                  sys.exit(1)
+              result=[("F"+line+":Q"+line,[values])]
+              if assets:
+                  result.append(("AI"+line+":AK"+line,[assets]))
+              update(result)
+              if halt:
+                  pending(i+1,"未计算｜权限或配额")
+                  break
+          """
+          compile(worker, '<single-run>', 'exec')
+          print('Pilot syntax OK',flush=True)
+          request_body={'overrides':{'taskCount':1,'timeout':'600s','containerOverrides':[{'args':['-c',worker]}]}}
+          op=call(job+':run',request_body,token)
           print('Accepted operation:',op['name'].split('/')[-1],flush=True)
